@@ -59,4 +59,12 @@ install(TARGETS cubemars_hardware
 ## EXPORTS
 ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)
 ament_export_dependencies(${THIS_PACKAGE_INCLUDE_DEPENDS})
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_torque_trip_monitor test/test_torque_trip_monitor.cpp)
+  target_include_directories(test_torque_trip_monitor PRIVATE include)
+  target_compile_features(test_torque_trip_monitor PUBLIC cxx_std_17)
+endif()
+
 ament_package()

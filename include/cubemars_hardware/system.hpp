@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 #include <cstdint>
+#include <chrono>
+#include <fstream>
 
 #include "hardware_interface/handle.hpp"
 #include "hardware_interface/hardware_info.hpp"
@@ -17,6 +19,7 @@
 #include "cubemars_hardware/visibility_control.h"
 #include "cubemars_hardware/can.hpp"
 #include "cubemars_hardware/position_unwrapper.hpp"
+#include "cubemars_hardware/torque_trip_monitor.hpp"
 
 namespace cubemars_hardware
 {
@@ -84,17 +87,24 @@ private:
   std::vector<double> erpm_conversions_;
   std::vector<double> torque_constants_;
   std::vector<double> enc_offs_;
-  std::vector<double> trq_limits_;
   std::vector<double> max_current_limits_;
   std::vector<double> max_torque_limits_;
+  std::vector<double> continuous_torque_trip_limits_;
+  std::vector<double> peak_torque_limits_;
   std::vector<double> max_velocity_limits_;
   std::vector<std::pair<std::int16_t, std::int16_t>> limits_;
   std::vector<bool> read_only_;
   std::vector<PositionUnwrapper> position_unwrappers_;
+  std::vector<TorqueTripMonitor> torque_trip_monitors_;
+
+  std::chrono::milliseconds torque_trip_duration_{5000};
+  std::chrono::milliseconds peak_torque_trip_duration_{40};
 
   CanSocket can_;
   int can_bus_{0};
   std::vector<std::uint32_t> can_ids_;
+  std::ofstream can_log_file_;
+  std::uint64_t can_log_frame_index_{0};
 
   enum control_mode_t : std::uint8_t
   {

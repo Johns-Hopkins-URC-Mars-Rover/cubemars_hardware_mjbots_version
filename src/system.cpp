@@ -2,7 +2,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <ctime>
+#include <iomanip>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -19,10 +22,9 @@ constexpr double kDefaultMaxTorque = 18.0;
 // Servo-mode status frames are sent with extended ID 0x2900 | driver_id.
 constexpr std::uint32_t kStatusFrameMask = 0xFFFFU;
 constexpr std::uint32_t kStatusFrameBase = 0x2900U;
-// Raw current is int16 in 0.01 A units. Frames above this are treated as corrupt.
-// Manual (v1.0.18, 5.2.1): current is int16 in 0.01 A, valid range -6000..6000 (+-60 A).
+// Assumption pending firmware 2.0 verification: status current is int16 in 0.01 A units,
+// valid range -6000..6000 (+-60 A), per manual v1.0.18, section 5.2.1.
 constexpr double kMaxRawCurrent = 6000.0;
-constexpr double kMaxPlausibleRawCurrentFactor = 3.0;
 constexpr double kDefaultMaxVelocity = 300.0 * 2.0 * M_PI / 60.0;
 
 double get_joint_limit(
@@ -38,6 +40,38 @@ double get_joint_limit(
     throw std::invalid_argument(std::string("invalid ") + parameter + " for joint " + joint.name);
   }
   return value;
+}
+
+std::chrono::milliseconds get_hardware_duration(
+  const hardware_interface::HardwareInfo & info,
+  const char * parameter,
+  long long default_value)
+{
+  const auto it = info.hardware_parameters.find(parameter);
+  if (it == info.hardware_parameters.end()) {
+    return std::chrono::milliseconds(default_value);
+  }
+
+  std::size_t parsed_characters = 0;
+  const long long value = std::stoll(it->second, &parsed_characters);
+  if (parsed_characters != it->second.size() || value <= 0) {
+    throw std::invalid_argument(std::string("invalid ") + parameter);
+  }
+  return std::chrono::milliseconds(value);
+}
+
+std::string csv_escape(const std::string & value)
+{
+  std::string escaped = "\"";
+  for (const char character : value) {
+    if (character == '"') {
+      escaped += "\"\"";
+    } else {
+      escaped += character;
+    }
+  }
+  escaped += '"';
+  return escaped;
 }
 }
 
@@ -66,6 +100,15 @@ hardware_interface::CallbackReturn CubeMarsSystemHardware::on_init(
     return hardware_interface::CallbackReturn::ERROR;
   }
 
+  try {
+    torque_trip_duration_ = get_hardware_duration(info_, "torque_trip_duration_ms", 5000);
+    peak_torque_trip_duration_ =
+      get_hardware_duration(info_, "peak_torque_trip_duration_ms", 40);
+  } catch (const std::exception & exception) {
+    RCLCPP_ERROR(rclcpp::get_logger("CubeMarsSystemHardware"), "%s", exception.what());
+    return hardware_interface::CallbackReturn::ERROR;
+  }
+
   hw_states_positions_.resize(info_.joints.size(), std::numeric_limits<double>::quiet_NaN());
   hw_states_velocities_.resize(info_.joints.size(), std::numeric_limits<double>::quiet_NaN());
   hw_states_efforts_.resize(info_.joints.size(), std::numeric_limits<double>::quiet_NaN());
@@ -76,6 +119,7 @@ hardware_interface::CallbackReturn CubeMarsSystemHardware::on_init(
   hw_commands_efforts_.resize(info_.joints.size(), std::numeric_limits<double>::quiet_NaN());
   control_mode_.resize(info_.joints.size(), control_mode_t::UNDEFINED);
   position_unwrappers_.resize(info_.joints.size());
+  torque_trip_monitors_.resize(info_.joints.size());
 
   for (const hardware_interface::ComponentInfo & joint : info_.joints)
   {
@@ -84,9 +128,21 @@ hardware_interface::CallbackReturn CubeMarsSystemHardware::on_init(
       joint.parameters.count("pole_pairs") != 0 &&
       joint.parameters.count("gear_ratio") != 0)
     {
-      can_ids_.emplace_back(std::stoul(joint.parameters.at("can_id")));
-      torque_constants_.emplace_back(std::stod(joint.parameters.at("kt")));
+      const double torque_constant = std::stod(joint.parameters.at("kt"));
       const double gear_ratio = std::stod(joint.parameters.at("gear_ratio"));
+      if (
+        !std::isfinite(torque_constant) || torque_constant <= 0.0 ||
+        !std::isfinite(gear_ratio) || gear_ratio <= 0.0)
+      {
+        RCLCPP_ERROR(
+          rclcpp::get_logger("CubeMarsSystemHardware"),
+          "kt and gear_ratio must be finite and positive for joint %s",
+          joint.name.c_str());
+        return hardware_interface::CallbackReturn::ERROR;
+      }
+
+      can_ids_.emplace_back(std::stoul(joint.parameters.at("can_id")));
+      torque_constants_.emplace_back(torque_constant);
       double erpm_conversion = std::stoi(joint.parameters.at("pole_pairs")) * 
         gear_ratio * 60 / (2 * M_PI);
       erpm_conversions_.emplace_back(erpm_conversion);
@@ -95,6 +151,16 @@ hardware_interface::CallbackReturn CubeMarsSystemHardware::on_init(
           joint, "max_current", kDefaultMaxCurrent));
         max_torque_limits_.emplace_back(get_joint_limit(
           joint, "max_torque", kDefaultMaxTorque));
+        continuous_torque_trip_limits_.emplace_back(std::max(
+            max_torque_limits_.back(),
+            torque_constant * gear_ratio * max_current_limits_.back()));
+        peak_torque_limits_.emplace_back(get_joint_limit(
+          joint, "peak_torque", continuous_torque_trip_limits_.back()));
+        if (peak_torque_limits_.back() < continuous_torque_trip_limits_.back()) {
+          throw std::invalid_argument(
+                  "peak_torque must be greater than or equal to the continuous torque trip limit for joint " +
+                  joint.name);
+        }
         max_velocity_limits_.emplace_back(get_joint_limit(
           joint, "max_velocity", kDefaultMaxVelocity));
       } catch (const std::exception & exception) {
@@ -148,15 +214,6 @@ hardware_interface::CallbackReturn CubeMarsSystemHardware::on_init(
       enc_offs_.emplace_back(0);
     }
 
-    if (joint.parameters.count("trq_limit") != 0 && std::stod(joint.parameters.at("trq_limit")) > 0)
-    {
-      trq_limits_.emplace_back(std::stod(joint.parameters.at("trq_limit")));
-    }
-    else
-    {
-      trq_limits_.emplace_back(max_torque_limits_.back());
-    }
-
     if (joint.parameters.count("read_only") != 0 && std::stoi(joint.parameters.at("read_only")) == 1)
     {
       read_only_.emplace_back(true);
@@ -167,6 +224,42 @@ hardware_interface::CallbackReturn CubeMarsSystemHardware::on_init(
     }
   }
 
+  const auto log_path = info_.hardware_parameters.find("can_log_file");
+  if (log_path != info_.hardware_parameters.end() && !log_path->second.empty()) {
+    can_log_file_.open(log_path->second, std::ios::out | std::ios::app);
+    if (!can_log_file_.is_open()) {
+      RCLCPP_ERROR(
+        rclcpp::get_logger("CubeMarsSystemHardware"),
+        "Could not open CAN log file: %s", log_path->second.c_str());
+      return hardware_interface::CallbackReturn::ERROR;
+    }
+
+    can_log_file_.seekp(0, std::ios::end);
+    if (!can_log_file_) {
+      RCLCPP_ERROR(
+        rclcpp::get_logger("CubeMarsSystemHardware"),
+        "Could not inspect CAN log file: %s", log_path->second.c_str());
+      return hardware_interface::CallbackReturn::ERROR;
+    }
+    if (can_log_file_.tellp() == std::streampos(0)) {
+      can_log_file_
+        << "timestamp_utc,frame_index,can_id_hex,dlc,data_hex,joint,decode_status,"
+        << "position_raw,position_deg,velocity_raw,velocity_rad_s,current_raw,current_a,"
+        << "temperature_c,fault_code,estimated_torque_nm\n";
+      can_log_file_.flush();
+      if (!can_log_file_) {
+        RCLCPP_ERROR(
+          rclcpp::get_logger("CubeMarsSystemHardware"),
+          "Could not write CAN log header to: %s", log_path->second.c_str());
+        return hardware_interface::CallbackReturn::ERROR;
+      }
+    }
+
+    RCLCPP_INFO(
+      rclcpp::get_logger("CubeMarsSystemHardware"),
+      "Logging received CAN frames to: %s", log_path->second.c_str());
+  }
+
   return hardware_interface::CallbackReturn::SUCCESS;
 }
 
@@ -175,6 +268,9 @@ hardware_interface::CallbackReturn CubeMarsSystemHardware::on_configure(
 {
   for (auto & unwrapper : position_unwrappers_) {
     unwrapper.reset();
+  }
+  for (auto & monitor : torque_trip_monitors_) {
+    monitor.reset();
   }
 
   const hardware_interface::CallbackReturn result = can_.connect(can_bus_, can_ids_, kStatusFrameMask)
@@ -189,7 +285,18 @@ hardware_interface::CallbackReturn CubeMarsSystemHardware::on_configure(
 hardware_interface::CallbackReturn CubeMarsSystemHardware::on_cleanup(
   const rclcpp_lifecycle::State & /*previous_state*/)
 {
-  const hardware_interface::CallbackReturn result = can_.disconnect()
+  const bool can_disconnected = can_.disconnect();
+  bool log_closed = true;
+  if (can_log_file_.is_open()) {
+    can_log_file_.flush();
+    log_closed = static_cast<bool>(can_log_file_);
+    can_log_file_.close();
+  }
+
+  if (!log_closed) {
+    RCLCPP_ERROR(rclcpp::get_logger("CubeMarsSystemHardware"), "Failed to flush CAN log file.");
+  }
+  const hardware_interface::CallbackReturn result = can_disconnected && log_closed
                                                       ? hardware_interface::CallbackReturn::SUCCESS
                                                       : hardware_interface::CallbackReturn::FAILURE;
 
@@ -340,6 +447,9 @@ hardware_interface::CallbackReturn CubeMarsSystemHardware::on_activate(
   for (auto & unwrapper : position_unwrappers_) {
     unwrapper.reset();
   }
+  for (auto & monitor : torque_trip_monitors_) {
+    monitor.reset();
+  }
   return hardware_interface::CallbackReturn::SUCCESS;
 }
 
@@ -367,13 +477,112 @@ hardware_interface::return_type CubeMarsSystemHardware::read(
   // read all buffered CAN messages
   while (can_.read_nonblocking(read_id, read_data, read_len))
   {
+    const std::uint32_t frame_id = read_id;
+    const bool status_frame =
+      read_len == 8 && (frame_id & 0xFF00U) == kStatusFrameBase;
+    const std::uint32_t driver_id = frame_id & 0xFFU;
+    if (can_log_file_.is_open()) {
+      const auto it = status_frame ?
+        std::find(can_ids_.begin(), can_ids_.end(), driver_id) : can_ids_.end();
+      const std::size_t joint_index = it == can_ids_.end() ?
+        can_ids_.size() : static_cast<std::size_t>(std::distance(can_ids_.begin(), it));
+
+      std::int16_t raw_position = 0;
+      std::int16_t raw_velocity = 0;
+      std::int16_t raw_current = 0;
+      std::uint8_t temperature = 0;
+      std::uint8_t fault_code = 0;
+      double estimated_torque = 0.0;
+      bool has_estimated_torque = false;
+      std::string decode_status = "ignored_non_status";
+
+      if (status_frame) {
+        raw_position = static_cast<std::int16_t>(
+          static_cast<std::uint16_t>(read_data[0]) << 8 | read_data[1]);
+        raw_velocity = static_cast<std::int16_t>(
+          static_cast<std::uint16_t>(read_data[2]) << 8 | read_data[3]);
+        raw_current = static_cast<std::int16_t>(
+          static_cast<std::uint16_t>(read_data[4]) << 8 | read_data[5]);
+        temperature = read_data[6];
+        fault_code = read_data[7];
+
+        if (fault_code != 0) {
+          decode_status = "motor_fault";
+        } else if (joint_index == can_ids_.size()) {
+          decode_status = "unknown_motor";
+        } else if (std::abs(static_cast<double>(raw_current)) > kMaxRawCurrent) {
+          decode_status = "implausible_current";
+        } else {
+          decode_status = "accepted";
+        }
+
+        if (
+          joint_index != can_ids_.size() &&
+          std::abs(static_cast<double>(raw_current)) <= kMaxRawCurrent)
+        {
+          const double current_a = raw_current * 0.01;
+          estimated_torque = current_a * torque_constants_[joint_index] *
+            std::stod(info_.joints[joint_index].parameters.at("gear_ratio"));
+          has_estimated_torque = true;
+        }
+      }
+
+      const auto now = std::chrono::system_clock::now();
+      const auto now_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch());
+      const std::time_t now_seconds = std::chrono::system_clock::to_time_t(now);
+      std::tm utc_time{};
+      gmtime_r(&now_seconds, &utc_time);
+
+      std::ostringstream row;
+      row << std::put_time(&utc_time, "%Y-%m-%dT%H:%M:%S") << '.'
+          << std::setw(6) << std::setfill('0') << (now_us.count() % 1000000) << "Z,"
+          << can_log_frame_index_++ << ",0x" << std::uppercase << std::hex << frame_id
+          << std::dec << ',' << static_cast<unsigned int>(read_len) << ',';
+
+      const std::size_t logged_bytes = std::min<std::size_t>(read_len, sizeof(read_data));
+      for (std::size_t byte = 0; byte < logged_bytes; ++byte) {
+        if (byte != 0) {
+          row << ' ';
+        }
+        row << std::hex << std::setw(2) << std::setfill('0')
+            << static_cast<unsigned int>(read_data[byte]);
+      }
+
+      row << std::dec << ',' << csv_escape(joint_index == can_ids_.size() ?
+        std::string() : info_.joints[joint_index].name)
+          << ',' << decode_status << ',';
+      if (status_frame) {
+        row << raw_position << ',' << std::fixed << std::setprecision(1)
+            << raw_position * 0.1 << ',' << raw_velocity << ',';
+        if (joint_index != can_ids_.size()) {
+          row << std::setprecision(6)
+              << raw_velocity * 10.0 / erpm_conversions_[joint_index];
+        }
+        row << ',' << raw_current << ',' << std::setprecision(2) << raw_current * 0.01
+            << ',' << static_cast<unsigned int>(temperature) << ','
+            << static_cast<unsigned int>(fault_code) << ',';
+        if (has_estimated_torque) {
+          row << std::setprecision(3) << estimated_torque;
+        }
+      } else {
+        row << ",,,,,,,,";
+      }
+      row << '\n';
+      can_log_file_ << row.str();
+      if (!can_log_file_) {
+        RCLCPP_ERROR(rclcpp::get_logger("CubeMarsSystemHardware"), "Failed to write CAN log row.");
+        can_log_file_.close();
+      }
+    }
+
     // Only accept full 8-byte servo status frames (ID 0x29xx). Anything else (short frames,
     // other packet types sharing the low ID byte) would otherwise be decoded as garbage.
-    if (read_len != 8 || (read_id & 0xFF00U) != kStatusFrameBase)
+    if (!status_frame)
     {
       continue;
     }
-    read_id &= 0xFFU;
+    read_id = driver_id;
     if (read_data[7] != 0)
     {
       switch(read_data[7])
@@ -402,6 +611,13 @@ hardware_interface::return_type CubeMarsSystemHardware::read(
         default:
           break;
       }
+      if (can_log_file_.is_open()) {
+        can_log_file_.flush();
+        if (!can_log_file_) {
+          RCLCPP_ERROR(rclcpp::get_logger("CubeMarsSystemHardware"), "Failed to flush CAN log file.");
+          can_log_file_.close();
+        }
+      }
       return hardware_interface::return_type::ERROR;
     }
     auto it = std::find(can_ids_.begin(), can_ids_.end(), read_id);
@@ -409,9 +625,7 @@ hardware_interface::return_type CubeMarsSystemHardware::read(
     {
       int i = std::distance(can_ids_.begin(), it);
       const std::int16_t raw_current = static_cast<std::int16_t>(read_data[4] << 8 | read_data[5]);
-      const double raw_current_limit = std::min(
-        kMaxRawCurrent, kMaxPlausibleRawCurrentFactor * max_current_limits_[i] * 100.0);
-      if (std::abs(static_cast<double>(raw_current)) > raw_current_limit)
+      if (std::abs(static_cast<double>(raw_current)) > kMaxRawCurrent)
       {
         RCLCPP_WARN(
           rclcpp::get_logger("CubeMarsSystemHardware"),
@@ -431,6 +645,16 @@ hardware_interface::return_type CubeMarsSystemHardware::read(
     }
   }
 
+  if (can_log_file_.is_open()) {
+    can_log_file_.flush();
+    if (!can_log_file_) {
+      RCLCPP_ERROR(rclcpp::get_logger("CubeMarsSystemHardware"), "Failed to flush CAN log file.");
+      can_log_file_.close();
+    }
+  }
+
+  const auto sample_time = TorqueTripMonitor::Clock::now();
+
   // check if all CAN IDs have received a message
   for (std::size_t i = 0; i < info_.joints.size(); i++)
   {
@@ -446,14 +670,21 @@ hardware_interface::return_type CubeMarsSystemHardware::read(
       // Unit conversions
       hw_states_positions_[i] = hw_states_positions_[i] * 0.1 * M_PI / 180 - enc_offs_[i];
       hw_states_velocities_[i] = hw_states_velocities_[i] * 10 / erpm_conversions_[i];
+      // Estimated output torque assumes the reported motor current is torque-producing current
+      // and the gearbox has no losses; verify this status-field assumption for firmware 2.0.
       hw_states_efforts_[i] = hw_states_efforts_[i] * 0.01 * torque_constants_[i] *
         std::stod(info_.joints[i].parameters.at("gear_ratio"));
-      if (trq_limits_[i] != 0 && std::abs(hw_states_efforts_[i]) > trq_limits_[i])
+      const auto trip = torque_trip_monitors_[i].update(
+        hw_states_efforts_[i], continuous_torque_trip_limits_[i], peak_torque_limits_[i], sample_time,
+        torque_trip_duration_, peak_torque_trip_duration_);
+      if (trip != TorqueTripMonitor::Trip::NONE)
       {
         RCLCPP_ERROR(rclcpp::get_logger("CubeMarsSystemHardware"),
-          "Joint %lu went over torque limit.", i);
-        
-        // disable motor
+          "Joint %lu estimated torque %.2f Nm exceeded the %s torque trip threshold.",
+          i, hw_states_efforts_[i],
+          trip == TorqueTripMonitor::Trip::PEAK ? "peak" : "continuous");
+
+        // Request zero current for the joint.
         std::uint8_t data[4] = {0, 0, 0, 0};
         if (!can_.write_message(can_ids_[i] | CURRENT_LOOP << 8, data, 4)) {
           RCLCPP_ERROR(
@@ -519,13 +750,15 @@ hardware_interface::return_type CubeMarsSystemHardware::write(
           {
             const double limited_effort = std::clamp(
               hw_commands_efforts_[i], -max_torque_limits_[i], max_torque_limits_[i]);
+            const double gear_ratio = std::stod(info_.joints[i].parameters.at("gear_ratio"));
             const double requested_current = limited_effort * 1000 /
-              (torque_constants_[i] * std::stod(info_.joints[i].parameters.at("gear_ratio")));
+              (torque_constants_[i] * gear_ratio);
+            const double max_current_milliamps = max_current_limits_[i] * 1000;
             const double current_limit_from_torque =
-              max_torque_limits_[i] * 1000 / torque_constants_[i];
+              max_torque_limits_[i] * 1000 / (torque_constants_[i] * gear_ratio);
             const double limited_current = std::clamp(
-              requested_current, -max_current_limits_[i],
-              std::min(max_current_limits_[i], current_limit_from_torque));
+              requested_current, -max_current_milliamps,
+              std::min(max_current_milliamps, current_limit_from_torque));
             std::int32_t current = static_cast<std::int32_t>(limited_current);
             if (std::abs(current) >= 60000)
             {

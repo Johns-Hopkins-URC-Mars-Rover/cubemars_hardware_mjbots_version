@@ -55,20 +55,31 @@ An example `ros2_control` URDF config with this hardware interface can be found 
 
 `hardware` tag:
 - `can_channel`: pi3hat CAN channel, 1 through 5
+- `can_log_file`: OPTIONAL. Path to an append-only CSV file for received CAN frames. Omit or leave empty to disable logging. The file includes raw frame IDs/bytes and decoded status fields, current, and estimated torque; a header is written when the file is empty. Use an absolute path for predictable launch behavior. If the file cannot be opened, hardware initialization fails. A runtime write failure is reported and disables logging without stopping hardware reads.
+- `torque_trip_duration_ms`: OPTIONAL. Time estimated torque may remain above the continuous trip threshold before a trip. Defaults to 5000 ms.
+- `peak_torque_trip_duration_ms`: OPTIONAL. Time estimated torque may remain above `peak_torque` before a trip. Defaults to 40 ms.
 
 `joint` tag:
 - `can_id`: CAN ID of the actuator
 - `pole_pairs`: Pole pairs. Used for unit conversion
 - `gear_ratio`: Gear ratio. Used for unit conversion
-- `kt`: Torque constant. Used to convert current to torque
-- `trq_limit`: OPTIONAL. Torque limit. If the limit is reached the motor is disabled and the hardware interface is shutdown.
+- `kt`: Motor torque constant. Used with `gear_ratio` to estimate output torque from current.
 - `max_current`: OPTIONAL. Maximum commanded motor current in amperes. Defaults to 18 A.
-- `max_torque`: OPTIONAL. Maximum commanded/output torque in Nm. Defaults to 18 Nm.
+- `max_torque`: OPTIONAL. Continuous joint torque command limit in Nm. Defaults to 18 Nm. It clamps effort-loop commands and contributes to the measured-effort trip threshold.
+- `peak_torque`: OPTIONAL. Peak estimated joint torque trip threshold in Nm. Defaults to the continuous trip threshold, `max(max_torque, kt * gear_ratio * max_current)`. It cannot be lower than that threshold. Exceeding it for `peak_torque_trip_duration_ms` sends a zero-current command for that joint and returns a hardware error. Exceeding the continuous trip threshold for `torque_trip_duration_ms` has the same response. Neither threshold limits torque in speed or position mode before a trip.
 - `max_velocity`: OPTIONAL. Maximum commanded joint velocity in rad/s. Defaults to 300 rpm (approximately 31.4 rad/s). Position-only mode cannot enforce this limit; use both `vel_limit` and `acc_limit` to select position-speed mode.
 - `enc_off`: OPTIONAL. Encoder offset in $\text{rad}$. (see explanation below)
 - `vel_limit`: OPTIONAL. Velocity limit in $\text{rad}/\text{s}$. (see explanation below)
 - `acc_limit`: OPTIONAL. Acceleration limit in $\text{rad}/\text{s}^2$. (see explanation below)
 - `read_only`: OPTIONAL. If set to 1, the current position is logged and no commands are sent to the motors.
+
+The reported effort is an estimate based on the status-current field, `kt`, and `gear_ratio`; it assumes no gearbox losses and has not been calibrated against output torque. The status-current scaling in this driver assumes the v1.0.18 manual's signed int16 value in 0.01 A units; verify that this matches the firmware 2.0 status frame before relying on the estimate for safety trips. The AK70-10 KV100 product data does not specify a permissible peak-torque duration, so the trip durations above are application settings, not manufacturer-approved thermal limits.
+
+To enable CSV logging, add this under the `ros2_control` `<hardware>` element:
+```xml
+<param name="can_log_file">/tmp/cubemars_can.csv</param>
+```
+The driver appends one row for every dequeued CAN frame and flushes once per `read()` cycle. `timestamp_utc` is the host time when the frame is processed, and `frame_index` resets each time the driver initializes. `decode_status` distinguishes accepted status frames from motor faults, implausible current, unknown motors, and frames that are not servo status frames. Logging performs synchronous file I/O in the control read path and may affect timing; enable it for diagnostics rather than relying on hard real-time behavior while logging.
 
 ### Encoder Offset
 For single-encoder motors there might be an offset between your desired origin and the zero position of the motor on startup. You can compensate for this offset by using `enc_off`. Note that for this to work properly, the motor has to be close to the origin on startup, otherwise the encoder value will wrap around.
